@@ -1,0 +1,230 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 14496f9..0507f58 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -549,8 +549,12 @@ llama_context::llama_context(
+         }
+ 
+         if (cparams.moe_cache_size > 0) {
+-            if (llama_moe_cache_direct_io() && cparams.n_ubatch > llama_moe_cache::max_batch) {
+-                throw std::runtime_error(format("MoE cache direct I/O needs n_ubatch <= %d, larger ubatches read the mapped experts", (int) llama_moe_cache::max_batch));
++            if (llama_moe_cache::max_batch_overridden() && !llama_moe_cache_direct_io()) {
++                throw std::runtime_error("LLAMA_MOE_CACHE_MAX_BATCH needs LLAMA_MOE_CACHE_DIRECT_IO=1");
++            }
++            if (llama_moe_cache_direct_io() && cparams.n_ubatch > llama_moe_cache::max_batch()) {
++                throw std::runtime_error(format("MoE cache direct I/O needs n_ubatch <= %d, larger ubatches read the mapped experts "
++                    "(LLAMA_MOE_CACHE_MAX_BATCH raises the limit when every pool can hold the experts one ubatch can select)", (int) llama_moe_cache::max_batch()));
+             }
+             moe_cache = std::make_unique<llama_moe_cache>(model, backend_ptrs, backend_buft, cparams.moe_cache_size);
+             if (llama_moe_cache_direct_io()) {
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 5339ed3..f14b5b1 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -33,6 +33,33 @@
+ #include <unistd.h>
+ #endif
+ 
++// LLAMA_MOE_CACHE_MAX_BATCH, read once; an invalid value is refused at the first use, at context creation
++static int64_t llama_moe_cache_max_batch_env(bool * set) {
++    const char * s = getenv("LLAMA_MOE_CACHE_MAX_BATCH");
++    *set = s != nullptr && *s != '\0';
++    if (!*set) {
++        return 32;
++    }
++    char * end = nullptr;
++    const long long x = strtoll(s, &end, 10);
++    if (end == s || *end != '\0' || x < 32 || x > 4096) {
++        throw std::runtime_error(format("LLAMA_MOE_CACHE_MAX_BATCH must be an integer from 32 to 4096, got '%s'", s));
++    }
++    return (int64_t) x;
++}
++
++int64_t llama_moe_cache::max_batch() {
++    static bool set = false;
++    static const int64_t v = llama_moe_cache_max_batch_env(&set);
++    return v;
++}
++
++bool llama_moe_cache::max_batch_overridden() {
++    max_batch();
++    const char * s = getenv("LLAMA_MOE_CACHE_MAX_BATCH");
++    return s != nullptr && *s != '\0';
++}
++
+ bool llama_moe_cache_direct_io() {
+     const char * v = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
+     return v != nullptr && atoi(v) != 0;
+@@ -540,7 +567,6 @@ struct llama_moe_cache::impl {
+         size_t bytes  = 0;
+     };
+ 
+-    static constexpr int64_t max_batch = llama_moe_cache::max_batch;
+ 
+     int32_t n_expert_used;
+ 
+@@ -571,6 +597,22 @@ struct llama_moe_cache::impl {
+     size_t dio_bytes  = 0; // read from the files, including the page alignment, up to the end of the file
+     int32_t il_trace  = -1; // LLAMA_MOE_CACHE_DIRECT_IO_TRACE=1: log the bytes read after each ubatch, at this layer
+ 
++    // LLAMA_MOE_CACHE_TIMING=1: per-layer wall time of the copy callback's parts, logged with the stats
++    struct layer_time {
++        double wait_us = 0; // ids readback, including the synchronize that waits for the device to compute them
++        double plan_us = 0; // slot planning (SLRU)
++        double read_us = 0; // direct reads (parallel pool)
++        double set_us  = 0; // uploads into the banks (tensor_set)
++        size_t n       = 0;
++    };
++    bool timing = false;
++    std::vector<layer_time> ltimes;
++    double acc_read_us = 0;
++    double acc_set_us  = 0;
++    // with LLAMA_MOE_CACHE_MAX_BATCH a whole layer can be one run of consecutive experts; a run is split at this size so the
++    // read pool keeps its parallelism and the staging buffer stays bounded (0 = never split, the default behaviour)
++    size_t max_run_bytes = 0;
++
+     // LLAMA_MOE_CACHE_EVICT_TRACE=1: log every fill and eviction, and count the fills of experts evicted before
+     struct evict_stats {
+         size_t fills     = 0;
+@@ -752,6 +794,12 @@ struct llama_moe_cache::impl {
+         if (n_tensors_host == 0) {
+             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
+         }
++        {
++            const char * tm = getenv("LLAMA_MOE_CACHE_TIMING");
++            timing = tm != nullptr && atoi(tm) != 0;
++            ltimes.assign(model.layers.size(), layer_time{});
++            max_run_bytes = llama_moe_cache::max_batch_overridden() ? (size_t) 32 << 20 : 0;
++        }
+         {
+             const char * et = getenv("LLAMA_MOE_CACHE_EVICT_TRACE");
+             evict_trace = et != nullptr && atoi(et) != 0;
+@@ -1208,7 +1256,9 @@ struct llama_moe_cache::impl {
+                 io_reads[k].dst = base + io_uploads[k].staging_offs;
+             }
+             io_res.assign(io_reads.size(), 0);
++            const int64_t t_read = ggml_time_us();
+             io_pool->run(io_reads.data(), io_reads.size(), io_res.data());
++            acc_read_us += ggml_time_us() - t_read;
+             // every read has ended: nothing is uploaded unless all of them succeeded
+             for (size_t k = 0; k < io_reads.size(); ++k) {
+                 if (io_res[k] != 0) {
+@@ -1216,9 +1266,11 @@ struct llama_moe_cache::impl {
+                 }
+             }
+             // synchronous like the serial path; the backend is idle since the synchronize in copy
++            const int64_t t_set = ggml_time_us();
+             for (const upload & u : io_uploads) {
+                 ggml_backend_tensor_set(u.bank, base + u.staging_offs + u.skip, u.bank_offs, u.size);
+             }
++            acc_set_us += ggml_time_us() - t_set;
+             io_reads.clear();
+             io_uploads.clear();
+             arena = 0;
+@@ -1232,7 +1284,8 @@ struct llama_moe_cache::impl {
+             const moe_cache_file & f = files[src.file];
+             for (size_t i = 0; i < fills.size();) {
+                 size_t n = 1;
+-                while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
++                while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n &&
++                        (max_run_bytes == 0 || (n + 1)*expert_size <= max_run_bytes)) {
+                     n++;
+                 }
+                 // the same page-aligned range as read_experts
+@@ -1265,7 +1318,8 @@ struct llama_moe_cache::impl {
+             const int64_t need = std::min(n_tokens*(int64_t) n_expert_used, l.slot_map->ne[1]);
+             if (need > groups[l.ig].n_slots) {
+                 throw std::runtime_error(format("MoE cache direct I/O: a ubatch of %lld tokens can select %lld experts of layer %d, more than the %d slots of its cache, "
+-                    "it would read the mapped experts (raise --moe-cache-mib or lower -ub)", (long long) n_tokens, (long long) need, il, (int) groups[l.ig].n_slots));
++                    "it would read the mapped experts (raise --moe-cache-mib or lower -ub%s)", (long long) n_tokens, (long long) need, il, (int) groups[l.ig].n_slots,
++                    llama_moe_cache::max_batch_overridden() ? "; LLAMA_MOE_CACHE_MAX_BATCH needs every pool to hold min(n_ubatch*n_expert_used, n_expert) slots" : ""));
+             }
+         }
+     }
+@@ -1277,7 +1331,7 @@ struct llama_moe_cache::impl {
+         const layer & l = layers[il];
+ 
+         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
+-        if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
++        if (n_tokens == 0 || n_tokens > llama_moe_cache::max_batch() || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
+             return nullptr;
+         }
+         return l.slot_map;
+@@ -1363,6 +1417,10 @@ struct llama_moe_cache::impl {
+         }
+         GGML_ASSERT(ggml_is_contiguous(sel));
+ 
++        const int64_t t_copy0 = ggml_time_us();
++        acc_read_us = 0;
++        acc_set_us  = 0;
++
+         // direct ids: the synchronous get copies the ids from shared memory, with no blit and no second wait
+         const bool direct = direct_ids_ok(sel, dst);
+         ids.resize(ggml_nelements(sel));
+@@ -1373,10 +1431,12 @@ struct llama_moe_cache::impl {
+             ggml_backend_synchronize(backend);
+         }
+ 
++        const int64_t t_ids = ggml_time_us();
+         size_t n_hit = 0;
+         if (!g.slru.plan(il, ids.data(), ids.size(), fills, n_hit)) {
+             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+         }
++        const int64_t t_plan = ggml_time_us();
+ 
+         if (evict_trace) {
+             const int32_t ig = l.ig;
+@@ -1434,6 +1494,15 @@ struct llama_moe_cache::impl {
+             keep->stop();
+         }
+ 
++        if (timing) {
++            layer_time & lt = ltimes[il];
++            lt.wait_us += t_ids - t_copy0;
++            lt.plan_us += t_plan - t_ids;
++            lt.read_us += acc_read_us;
++            lt.set_us  += acc_set_us;
++            lt.n++;
++        }
++
+         if (il == il_trace) {
+             LLAMA_LOG_INFO("llama_moe_cache: direct I/O trace: t_us = %lld, read = %zu\n", (long long) moe_cache_time_us(), dio_bytes);
+         }
+@@ -1470,6 +1539,20 @@ struct llama_moe_cache::impl {
+         if (direct_io) {
+             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: reads = %zu, read = %.2f MiB (%zu bytes)\n", dio_reads, dio_bytes/1024.0/1024.0, dio_bytes);
+         }
++        if (timing) {
++            layer_time tot;
++            for (size_t il = 0; il < ltimes.size(); ++il) {
++                const layer_time & lt = ltimes[il];
++                if (lt.n == 0) {
++                    continue;
++                }
++                tot.wait_us += lt.wait_us; tot.plan_us += lt.plan_us; tot.read_us += lt.read_us; tot.set_us += lt.set_us; tot.n += lt.n;
++                LLAMA_LOG_INFO("llama_moe_cache: timing: layer %zu: copies = %zu, wait = %.1f ms, plan = %.1f ms, read = %.1f ms, set = %.1f ms\n",
++                    il, lt.n, lt.wait_us/1e3, lt.plan_us/1e3, lt.read_us/1e3, lt.set_us/1e3);
++            }
++            LLAMA_LOG_INFO("llama_moe_cache: timing: total: copies = %zu, wait = %.1f ms, plan = %.1f ms, read = %.1f ms, set = %.1f ms\n",
++                tot.n, tot.wait_us/1e3, tot.plan_us/1e3, tot.read_us/1e3, tot.set_us/1e3);
++        }
+         if (evict_trace) {
+             evict_stats tot;
+             for (size_t ig = 0; ig < groups.size(); ++ig) {
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 67a2441..4dbdda6 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -12,8 +12,10 @@ struct llama_model;
+ // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
+ class llama_moe_cache {
+ public:
+-    // ubatches with more tokens do not read the cache
+-    static constexpr int64_t max_batch = 32;
++    // ubatches with more tokens do not read the cache: 32, or LLAMA_MOE_CACHE_MAX_BATCH (32..4096, direct I/O
++    // only; require_batch still refuses a ubatch that can select more experts of a layer than its pool has slots)
++    static int64_t max_batch();
++    static bool max_batch_overridden();
+ 
+     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
+     llama_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size);

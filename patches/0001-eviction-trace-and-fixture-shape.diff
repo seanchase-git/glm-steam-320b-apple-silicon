@@ -1,0 +1,201 @@
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index abfaf7e..5339ed3 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -260,6 +260,8 @@ struct moe_cache_slru {
+     uint32_t seen_gen = 0;
+     std::vector<int32_t> uniq;
+ 
++    std::vector<int32_t> victims; // [fills] key evicted by each fill of the last plan, -1 if the slot was empty
++
+     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
+         this->n_expert = n_expert;
+         this->n_slots  = n_slots;
+@@ -332,6 +334,7 @@ struct moe_cache_slru {
+     // returns false if the ids select more distinct experts than there are slots
+     bool plan(int32_t il, const int32_t * ids, size_t n_ids, std::vector<fill> & fills, size_t & n_hit) {
+         fills.clear();
++        victims.clear();
+         n_hit = 0;
+ 
+         if (++seen_gen == 0) {
+@@ -366,6 +369,7 @@ struct moe_cache_slru {
+                 continue;
+             }
+             const int32_t s = victim(il);
++            victims.push_back(key_of[s]);
+             if (key_of[s] >= 0) {
+                 slot_map[key_of[s] / n_expert][key_of[s] % n_expert] = -1;
+             }
+@@ -567,6 +571,26 @@ struct llama_moe_cache::impl {
+     size_t dio_bytes  = 0; // read from the files, including the page alignment, up to the end of the file
+     int32_t il_trace  = -1; // LLAMA_MOE_CACHE_DIRECT_IO_TRACE=1: log the bytes read after each ubatch, at this layer
+ 
++    // LLAMA_MOE_CACHE_EVICT_TRACE=1: log every fill and eviction, and count the fills of experts evicted before
++    struct evict_stats {
++        size_t fills     = 0;
++        size_t evictions = 0;
++        size_t reloads   = 0; // fills of an expert that this cache evicted earlier
++    };
++    bool evict_trace = false;
++    std::vector<evict_stats> evict_by_group;
++    std::unordered_map<int64_t, uint32_t> evicted_times; // il*n_expert + expert -> times evicted
++    std::unordered_map<int64_t, uint32_t> reload_times;  // il*n_expert + expert -> fills after an eviction
++
++    static std::string group_types(const group & g) {
++        std::string res;
++        for (const ggml_tensor * t : g.ref) {
++            res += res.empty() ? "" : "/";
++            res += ggml_type_name(t->type);
++        }
++        return res;
++    }
++
+     bool direct_ids = false;        // LLAMA_MOE_CACHE_DIRECT_IDS; each copy still checks its buffers
+     bool direct_ids_warned = false;
+ 
+@@ -728,6 +752,21 @@ struct llama_moe_cache::impl {
+         if (n_tensors_host == 0) {
+             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
+         }
++        {
++            const char * et = getenv("LLAMA_MOE_CACHE_EVICT_TRACE");
++            evict_trace = et != nullptr && atoi(et) != 0;
++            evict_by_group.assign(groups.size(), evict_stats{});
++            if (evict_trace) {
++                for (size_t ig = 0; ig < groups.size(); ++ig) {
++                    std::string ls;
++                    for (int32_t il : groups[ig].layers) {
++                        ls += (ls.empty() ? "" : ",") + std::to_string(il);
++                    }
++                    LLAMA_LOG_INFO("llama_moe_cache: evict trace: group %zu types=%s layers=%s slots=%d experts=%lld\n",
++                        ig, group_types(groups[ig]).c_str(), ls.c_str(), groups[ig].n_slots, (long long) groups[ig].ref[0]->ne[2]);
++                }
++            }
++        }
+ 
+         auto init_ctx = [](size_t n_tensors) {
+             ggml_init_params params = {
+@@ -1339,6 +1378,31 @@ struct llama_moe_cache::impl {
+             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+         }
+ 
++        if (evict_trace) {
++            const int32_t ig = l.ig;
++            const int64_t n_exp = g.slru.n_expert;
++            GGML_ASSERT(g.slru.victims.size() == fills.size());
++            evict_stats & es = evict_by_group[ig];
++            for (size_t i = 0; i < fills.size(); ++i) {
++                const int32_t victim = g.slru.victims[i];
++                if (victim >= 0) {
++                    es.evictions++;
++                    evicted_times[victim]++;
++                    LLAMA_LOG_INFO("llama_moe_cache: evict trace: evict group=%d il=%d expert=%d slot=%d\n",
++                        ig, (int) (victim / n_exp), (int) (victim % n_exp), fills[i].slot);
++                }
++                const int64_t key = il*n_exp + fills[i].expert;
++                const bool reload = evicted_times.count(key) > 0;
++                es.fills++;
++                if (reload) {
++                    es.reloads++;
++                    reload_times[key]++;
++                }
++                LLAMA_LOG_INFO("llama_moe_cache: evict trace: fill group=%d il=%d expert=%d slot=%d reload=%d\n",
++                    ig, il, fills[i].expert, fills[i].slot, reload ? 1 : 0);
++            }
++        }
++
+         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
+         size_t bytes = 0;
+         if (direct_io && sidecar) {
+@@ -1406,6 +1470,17 @@ struct llama_moe_cache::impl {
+         if (direct_io) {
+             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: reads = %zu, read = %.2f MiB (%zu bytes)\n", dio_reads, dio_bytes/1024.0/1024.0, dio_bytes);
+         }
++        if (evict_trace) {
++            evict_stats tot;
++            for (size_t ig = 0; ig < groups.size(); ++ig) {
++                const evict_stats & es = evict_by_group[ig];
++                tot.fills += es.fills; tot.evictions += es.evictions; tot.reloads += es.reloads;
++                LLAMA_LOG_INFO("llama_moe_cache: evict trace: group %zu (%s): fills = %zu, evictions = %zu, reloads = %zu\n",
++                    ig, group_types(groups[ig]).c_str(), es.fills, es.evictions, es.reloads);
++            }
++            LLAMA_LOG_INFO("llama_moe_cache: evict trace: total: fills = %zu, evictions = %zu, reloads = %zu, distinct experts evicted = %zu, distinct experts reloaded = %zu\n",
++                tot.fills, tot.evictions, tot.reloads, evicted_times.size(), reload_times.size());
++        }
+     }
+ };
+ 
+diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
+index 519beca..7dc5dde 100644
+--- a/tests/test-llama-archs.cpp
++++ b/tests/test-llama-archs.cpp
+@@ -147,6 +147,22 @@ static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32
+ }
+ 
+ // MoE archs that are also tested with the experts in host memory
++// churn fixture: environment overrides for the glm5-next fixture shape, unset keeps the upstream shape
++// TEST_ARCHS_GLM5_N_EMBD, _N_FF, _N_LAYER, _N_EXPERT, _N_EXPERT_USED, _N_CTX
++static uint32_t glm5_fixture_env(const char * name, uint32_t def) {
++    const char * v = getenv(name);
++    if (v == nullptr || *v == '\0') {
++        return def;
++    }
++    char * end = nullptr;
++    const unsigned long x = strtoul(v, &end, 10);
++    if (end == v || *end != '\0' || x == 0 || x > 1000000) {
++        fprintf(stderr, "%s: invalid value '%s'\n", name, v);
++        exit(1);
++    }
++    return (uint32_t) x;
++}
++
+ static bool host_experts_test(const llm_arch arch) {
+     switch (arch) {
+         case LLM_ARCH_DEEPSEEK2:
+@@ -159,7 +175,7 @@ static bool host_experts_test(const llm_arch arch) {
+ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
+     gguf_context_ptr ret(gguf_init_empty());
+     llama_model_saver ms(arch, ret.get());
+-    const uint32_t n_ctx = 256;
++    const uint32_t n_ctx = arch == LLM_ARCH_GLM5_NEXT ? glm5_fixture_env("TEST_ARCHS_GLM5_N_CTX", 256) : 256;
+ 
+     uint32_t n_vocab = 128;
+     uint32_t n_embd  = 256;
+@@ -204,6 +220,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
+         n_embd = 128;
+         n_head = 1;
+         n_ff   = 192;
++        if (arch == LLM_ARCH_GLM5_NEXT) {
++            n_embd  = glm5_fixture_env("TEST_ARCHS_GLM5_N_EMBD",  n_embd);
++            n_ff    = glm5_fixture_env("TEST_ARCHS_GLM5_N_FF",    n_ff);
++            n_layer = glm5_fixture_env("TEST_ARCHS_GLM5_N_LAYER", n_layer);
++        }
+     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
+         n_layer = 3;
+     } else if (arch == LLM_ARCH_CHAMELEON) {
+@@ -266,7 +287,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
+         std::vector<uint32_t> n_head_per_layer;
+         n_head_per_layer.reserve(n_layer);
+         for (uint32_t il = 0; il < n_layer; il++) {
+-            n_head_per_layer.push_back(il == 1 ? 0 : n_head);
++            // glm5-next alternates attention and linear attention after layer 0, identical to il == 1 for two layers
++            const bool linear = arch == LLM_ARCH_GLM5_NEXT ? il % 2 == 1 : il == 1;
++            n_head_per_layer.push_back(linear ? 0 : n_head);
+         }
+         // GLM5 next KDA heads come from the uniform head count, only head_count_kv is per layer.
+         if (arch == LLM_ARCH_GLM5_NEXT) {
+@@ -495,8 +518,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
+         ms.add_kv(LLM_KV_EXPERT_LATENT_LENGTH,       n_ff);
+         ms.add_kv(LLM_KV_INTERLEAVE_MOE_LAYER_STEP,  uint32_t(2));
+         // with more experts than a ubatch uses, the copy of the used experts in host memory skips some of them
++        if (arch == LLM_ARCH_GLM5_NEXT) {
++            ms.add_kv(LLM_KV_EXPERT_COUNT,           glm5_fixture_env("TEST_ARCHS_GLM5_N_EXPERT", 2));
++            ms.add_kv(LLM_KV_EXPERT_USED_COUNT,      glm5_fixture_env("TEST_ARCHS_GLM5_N_EXPERT_USED", 2));
++        } else {
+         ms.add_kv(LLM_KV_EXPERT_COUNT,               uint32_t(host_experts_test(arch) ? 64 : 2));
+         ms.add_kv(LLM_KV_EXPERT_USED_COUNT,          uint32_t(2));
++        }
+         if (arch == LLM_ARCH_QWEN4EXP) {
+             // expert-pruned layout: the layers keep different numbers of routed experts
+             std::vector<uint32_t> n_expert_per_layer;

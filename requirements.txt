@@ -1,0 +1,2 @@
+# Python 3.11+. The harness itself uses only the standard library; the tests need pytest.
+pytest>=7

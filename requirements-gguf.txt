@@ -1,0 +1,6 @@
+# Optional. Needed only by harness/make_churn_fixture.py and the offline chat-template recipe in docs/run.md.
+# Both use GGUFReader from the engine tree's own gguf-py package, whose package import also loads PyYAML
+# (gguf/__init__.py imports gguf/metadata.py, which imports yaml). Installing gguf-py from the engine tree pulls in
+# its declared dependencies (numpy, pyyaml, tqdm, requests). Set ENGINE_SRC first; pip expands ${ENGINE_SRC}.
+#   ENGINE_SRC="<your engine checkout>" pip install -r requirements-gguf.txt
+${ENGINE_SRC}/gguf-py

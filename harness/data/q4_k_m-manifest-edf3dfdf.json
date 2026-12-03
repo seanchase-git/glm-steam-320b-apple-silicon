@@ -1,0 +1,55 @@
+{
+  "id": "bartowski/TheDrummer_GLM-Steam-320B-A18B-v2-GGUF",
+  "sha": "edf3dfdf9e97855a2875c5a5c56be7ceb4797c4c",
+  "source": "https://huggingface.co/api/models/bartowski/TheDrummer_GLM-Steam-320B-A18B-v2-GGUF/revision/edf3dfdf9e97855a2875c5a5c56be7ceb4797c4c?blobs=true (siblings filtered to the Q4_K_M shards)",
+  "siblings": [
+    {
+      "rfilename": "TheDrummer_GLM-Steam-320B-A18B-v2-Q4_K_M/TheDrummer_GLM-Steam-320B-A18B-v2-Q4_K_M-00001-of-00006.gguf",
+      "size": 38863994336,
+      "lfs": {
+        "sha256": "b3ad0628f00957dd7deb5f651561f762ab55b813c588d31bd9d5a8cf5ce6cae0",
+        "size": 38863994336
+      }
+    },
+    {
+      "rfilename": "TheDrummer_GLM-Steam-320B-A18B-v2-Q4_K_M/TheDrummer_GLM-Steam-320B-A18B-v2-Q4_K_M-00002-of-00006.gguf",
+      "size": 38865904256,
+      "lfs": {
+        "sha256": "3a6dde68430f96cc52ecc1f34e171dbba6261622deb234c277bbc4161c6ea561",
+        "size": 38865904256
+      }
+    },
+    {
+      "rfilename": "TheDrummer_GLM-Steam-320B-A18B-v2-Q4_K_M/TheDrummer_GLM-Steam-320B-A18B-v2-Q4_K_M-00003-of-00006.gguf",
+      "size": 39742424480,
+      "lfs": {
+        "sha256": "8f4ac810e69e3c8572c6a9d9cbb7a074e8b4c1044cff64b387d3b9e5f9a63e32",
+        "size": 39742424480
+      }
+    },
+    {
+      "rfilename": "TheDrummer_GLM-Steam-320B-A18B-v2-Q4_K_M/TheDrummer_GLM-Steam-320B-A18B-v2-Q4_K_M-00004-of-00006.gguf",
+      "size": 39497771712,
+      "lfs": {
+        "sha256": "aeff9b4788ccc751784723407f3215766bda80060461e8dec9d3695ff2bee755",
+        "size": 39497771712
+      }
+    },
+    {
+      "rfilename": "TheDrummer_GLM-Steam-320B-A18B-v2-Q4_K_M/TheDrummer_GLM-Steam-320B-A18B-v2-Q4_K_M-00005-of-00006.gguf",
+      "size": 39727203328,
+      "lfs": {
+        "sha256": "67c16bb7c663a7630db64d028602ad7d423c7088a130943eb53c88ddc51ef428",
+        "size": 39727203328
+      }
+    },
+    {
+      "rfilename": "TheDrummer_GLM-Steam-320B-A18B-v2-Q4_K_M/TheDrummer_GLM-Steam-320B-A18B-v2-Q4_K_M-00006-of-00006.gguf",
+      "size": 4130935136,
+      "lfs": {
+        "sha256": "b49a6bf6af5bfd77b0bf4a2225767c08e3a63aa3e7dcdce9f40c9324b4e551e6",
+        "size": 4130935136
+      }
+    }
+  ]
+}
